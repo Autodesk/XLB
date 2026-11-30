@@ -11,7 +11,8 @@ the Boussinesq body force
 with b the buoyancy vector (pointing up). Each step:
 
   1. the flow advances under the buoyancy force of the previous step,
-  2. its velocity is recovered and handed to the thermal solver,
+  2. its velocity is recovered and handed to the thermal solver (minus half the force: the
+     stored populations are post-collision, see ForceCorrectedVelocity),
   3. the temperature advances, advected by that velocity,
   4. the temperature is turned into the next buoyancy force with BoussinesqForce.
 
@@ -28,7 +29,7 @@ from xlb.grid import grid_factory
 from xlb.helper import omega_from_diffusivity
 from xlb.operator.stepper import IncompressibleNavierStokesStepper, ThermalStepper
 from xlb.operator.boundary_condition import EquilibriumBC, HalfwayBounceBackBC, ScalarDirichletBC, ScalarNeumannBC
-from xlb.operator.force import BoussinesqForce
+from xlb.operator.force import BoussinesqForce, ForceCorrectedVelocity
 from xlb.operator.macroscopic import Macroscopic, ZeroMoment
 from xlb.utils import save_fields_vtk, save_image
 import matplotlib.pyplot as plt
@@ -109,6 +110,7 @@ class BuoyantCavity2D:
         self.u, self.source = self.thermal_stepper.prepare_aux_fields()
 
         self.macroscopic = Macroscopic()
+        self.corrected_velocity = ForceCorrectedVelocity()
         self.zero_moment = ZeroMoment(velocity_set=self.thermal_velocity_set)
         self.boussinesq = BoussinesqForce(buoyancy=self.buoyancy, reference_value=self.t_cold)
 
@@ -127,11 +129,13 @@ class BuoyantCavity2D:
             self.f_0, self.f_1 = self.flow_stepper(self.f_0, self.f_1, self.bc_mask, self.missing_mask, self.omega_flow, i, self.force)
             self.f_0, self.f_1 = self.f_1, self.f_0
 
-            # 2. Recover the velocity and hand it to the scalar
+            # 2. Recover the velocity and hand it to the scalar: f_0 is post-collision, so its
+            #    velocity carries the whole force increment; the physical one is u - F/2
             if self.compute_backend == ComputeBackend.WARP:
                 self.rho, self.u = self.macroscopic(self.f_0, self.rho, self.u)
             else:
                 _, self.u = self.macroscopic(self.f_0)
+            self.u = self.corrected_velocity(self.u, self.force)
 
             # 3. Advance the scalar, advected by that velocity
             self.g_0, self.g_1 = self.thermal_stepper(
@@ -152,11 +156,8 @@ class BuoyantCavity2D:
     def fields(self):
         if self.compute_backend == ComputeBackend.WARP:
             # Warp fields carry a trailing z axis of size 1 in 2D
-            self.rho, self.u = self.macroscopic(self.f_0, self.rho, self.u)
-            self.phi = self.zero_moment(self.g_0, self.phi)
             return self.u.numpy()[..., 0], self.phi.numpy()[0, ..., 0]
-        _, u = self.macroscopic(self.f_0)
-        return np.asarray(u), np.asarray(self.zero_moment(self.g_0))[0]
+        return np.asarray(self.u), np.asarray(self.zero_moment(self.g_0))[0]
 
     def nusselt_number(self, temperature):
         """Average Nusselt number on the hot wall, normalized by the conduction solution.
