@@ -8,17 +8,16 @@ the Boussinesq body force
 
     F = b * (T - T_ref)
 
-with b the buoyancy vector (pointing up). Each step:
+with b the buoyancy vector (pointing up). The problem is assembled from the multiphysics
+building blocks:
 
-  1. the flow advances under the buoyancy force of the previous step,
-  2. its velocity is recovered and handed to the thermal solver (minus half the force: the
-     stored populations are post-collision, see ForceCorrectedVelocity),
-  3. the temperature advances, advected by that velocity,
-  4. the temperature is turned into the next buoyancy force with BoussinesqForce.
+  - a FlowModule (D2Q9) and a ScalarModule (D2Q5), each with its own boundary conditions;
+  - an AdvectionCoupling, which hands the physical flow velocity (minus half the force, see
+    ForceCorrectedVelocity) to the temperature after every flow step;
+  - a BoussinesqCoupling, which turns the new temperature into the force of the next flow step.
 
-On Warp every field stays on the device: the velocity is recovered straight into the
-thermal stepper's advecting-velocity field, and BoussinesqForce writes the force into a
-preallocated field that the flow stepper reads per node.
+The CoupledSolver steps the flow, applies the advection coupling, steps the temperature and
+applies the Boussinesq coupling. On Warp every field stays on the device.
 """
 
 import xlb
@@ -26,11 +25,10 @@ import xlb.velocity_set
 from xlb.compute_backend import ComputeBackend
 from xlb.precision_policy import PrecisionPolicy
 from xlb.grid import grid_factory
-from xlb.helper import omega_from_diffusivity
-from xlb.operator.stepper import IncompressibleNavierStokesStepper, ThermalStepper
+from xlb.operator.stepper import IncompressibleNavierStokesStepper, ScalarTransportStepper
 from xlb.operator.boundary_condition import EquilibriumBC, HalfwayBounceBackBC, ScalarDirichletBC, ScalarNeumannBC
-from xlb.operator.force import BoussinesqForce, ForceCorrectedVelocity
-from xlb.operator.macroscopic import Macroscopic, ZeroMoment
+from xlb.multiphysics import FlowModule, ScalarModule, AdvectionCoupling, BoussinesqCoupling, CoupledSolver
+from xlb.physics.thermal import mixed_convection, wall_nusselt
 from xlb.utils import save_fields_vtk, save_image
 import matplotlib.pyplot as plt
 import numpy as np
@@ -56,16 +54,11 @@ class BuoyantCavity2D:
         self.reynolds = reynolds
         self.t_hot, self.t_cold = 1.0, 0.0
 
-        clength = grid_shape[0] - 1
-
-        # Re sets the momentum diffusivity, Pe = Re * Pr the thermal one
-        viscosity = wall_vel * clength / reynolds
-        self.omega_flow = 1.0 / (3.0 * viscosity + 0.5)
-        self.diffusivity = wall_vel * clength / (reynolds * prandtl)
-        self.omega_thermal = omega_from_diffusivity(self.diffusivity, cs2=self.thermal_velocity_set)
-
-        # Ri = |b| * dT * L / U^2 with dT = 1, so |b| = Ri * U^2 / L
-        self.buoyancy = np.array([0.0, richardson * wall_vel**2 / clength])
+        # Re sets the momentum diffusivity, Pe = Re * Pr the thermal one, and Ri = |b| * dT * L / U^2
+        self.parameters = mixed_convection(reynolds, prandtl, richardson, wall_vel, grid_shape[0] - 1)
+        self.omega_flow = self.parameters.omega_flow
+        self.omega_thermal = self.parameters.omega_thermal(self.thermal_velocity_set)
+        self.buoyancy = np.array([0.0, self.parameters.buoyancy])
 
         print(f"Re = {reynolds:g}, Pr = {prandtl:g}, Ri = {richardson:g}")
         print(f"omega_flow = {self.omega_flow:.4f}, omega_thermal = {self.omega_thermal:.4f}")
@@ -77,98 +70,57 @@ class BuoyantCavity2D:
         box = self.grid.bounding_box_indices()
         box_no_edge = self.grid.bounding_box_indices(remove_edges=True)
 
-        # Flow: moving side walls, no-slip top and bottom (which own the corners)
+        # Flow: moving side walls, no-slip top and bottom (which own the corners). A zero
+        # force_vector selects the forced collision; the force itself comes from the coupling.
         noslip = [box["bottom"][i] + box["top"][i] for i in range(self.flow_velocity_set.d)]
-        flow_bcs = [
-            HalfwayBounceBackBC(indices=noslip),
-            EquilibriumBC(rho=1.0, u=(0.0, self.wall_vel), indices=box_no_edge["left"]),
-            EquilibriumBC(rho=1.0, u=(0.0, self.wall_vel), indices=box_no_edge["right"]),
-        ]
-        # A zero uniform force switches the collision to ForcedCollision; the buoyancy
-        # force itself is rebuilt from the temperature and passed on every call
-        self.flow_stepper = IncompressibleNavierStokesStepper(
+        flow_stepper = IncompressibleNavierStokesStepper(
             grid=self.grid,
-            boundary_conditions=flow_bcs,
+            boundary_conditions=[
+                HalfwayBounceBackBC(indices=noslip),
+                EquilibriumBC(rho=1.0, u=(0.0, self.wall_vel), indices=box_no_edge["left"]),
+                EquilibriumBC(rho=1.0, u=(0.0, self.wall_vel), indices=box_no_edge["right"]),
+            ],
             collision_type="BGK",
             force_vector=np.zeros(self.flow_velocity_set.d),
         )
-        self.f_0, self.f_1, self.bc_mask, self.missing_mask = self.flow_stepper.prepare_fields()
+        self.flow = FlowModule(flow_stepper, omega=self.omega_flow)
 
-        # Scalar: hot left, cold right, insulated top and bottom (the side walls own the corners)
+        # Temperature: hot left, cold right, insulated top and bottom (the side walls own the corners)
         insulated = [box_no_edge["bottom"][i] + box_no_edge["top"][i] for i in range(self.thermal_velocity_set.d)]
-        thermal_bcs = [
-            ScalarDirichletBC(value=self.t_hot, indices=box["left"]),
-            ScalarDirichletBC(value=self.t_cold, indices=box["right"]),
-            ScalarNeumannBC(flux=0.0, indices=insulated),
-        ]
-        self.thermal_stepper = ThermalStepper(
+        thermal_stepper = ScalarTransportStepper(
             grid=self.grid,
-            boundary_conditions=thermal_bcs,
+            boundary_conditions=[
+                ScalarDirichletBC(value=self.t_hot, indices=box["left"]),
+                ScalarDirichletBC(value=self.t_cold, indices=box["right"]),
+                ScalarNeumannBC(flux=0.0, indices=insulated),
+            ],
             velocity_set=self.thermal_velocity_set,
         )
-        self.g_0, self.g_1, self.bc_mask_thermal, self.missing_mask_thermal = self.thermal_stepper.prepare_fields(phi_init=self.t_cold)
-        self.u, self.source = self.thermal_stepper.prepare_aux_fields()
+        self.thermal = ScalarModule(thermal_stepper, omega=self.omega_thermal, phi_init=self.t_cold, name="temperature")
 
-        self.macroscopic = Macroscopic()
-        self.corrected_velocity = ForceCorrectedVelocity()
-        self.zero_moment = ZeroMoment(velocity_set=self.thermal_velocity_set)
-        self.boussinesq = BoussinesqForce(buoyancy=self.buoyancy, reference_value=self.t_cold)
-
-        # Warp operators write into preallocated outputs, so every field stays on the device
-        d = self.flow_velocity_set.d
-        if self.compute_backend == ComputeBackend.WARP:
-            self.rho = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
-            self.phi = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
-            self.force = self.grid.create_field(cardinality=d, dtype=self.precision_policy.store_precision)
-        else:
-            self.force = np.zeros((d, *self.grid_shape))
+        self.solver = CoupledSolver(
+            modules=[self.flow, self.thermal],
+            couplings=[
+                AdvectionCoupling(self.flow, self.thermal),
+                BoussinesqCoupling(self.thermal, self.flow, buoyancy=self.buoyancy, reference_value=self.t_cold),
+            ],
+        )
 
     def run(self, num_steps, post_process_interval=1000):
-        for i in range(num_steps):
-            # 1. Advance the flow under the current buoyancy force
-            self.f_0, self.f_1 = self.flow_stepper(self.f_0, self.f_1, self.bc_mask, self.missing_mask, self.omega_flow, i, self.force)
-            self.f_0, self.f_1 = self.f_1, self.f_0
-
-            # 2. Recover the velocity and hand it to the scalar: f_0 is post-collision, so its
-            #    velocity carries the whole force increment; the physical one is u - F/2
-            if self.compute_backend == ComputeBackend.WARP:
-                self.rho, self.u = self.macroscopic(self.f_0, self.rho, self.u)
-            else:
-                _, self.u = self.macroscopic(self.f_0)
-            self.u = self.corrected_velocity(self.u, self.force)
-
-            # 3. Advance the scalar, advected by that velocity
-            self.g_0, self.g_1 = self.thermal_stepper(
-                self.g_0, self.g_1, self.u, self.source, self.bc_mask_thermal, self.missing_mask_thermal, self.omega_thermal, i
-            )
-            self.g_0, self.g_1 = self.g_1, self.g_0
-
-            # 4. Turn the new temperature into the buoyancy force of the next step
-            if self.compute_backend == ComputeBackend.WARP:
-                self.phi = self.zero_moment(self.g_0, self.phi)
-                self.force = self.boussinesq(self.phi, self.force)
-            else:
-                self.force = self.boussinesq(self.zero_moment(self.g_0))
-
-            if i % post_process_interval == 0 or i == num_steps - 1:
-                self.post_process(i)
+        self.solver.run(num_steps, callback=self.post_process, interval=post_process_interval)
 
     def fields(self):
+        """Advecting velocity and temperature of the last step, as NumPy arrays."""
+        u, temperature = self.thermal.u, self.thermal.phi
         if self.compute_backend == ComputeBackend.WARP:
             # Warp fields carry a trailing z axis of size 1 in 2D
-            return self.u.numpy()[..., 0], self.phi.numpy()[0, ..., 0]
-        return np.asarray(self.u), np.asarray(self.zero_moment(self.g_0))[0]
+            return u.numpy()[..., 0], temperature.numpy()[0, ..., 0]
+        return np.asarray(u), np.asarray(temperature)[0]
 
     def nusselt_number(self, temperature):
-        """Average Nusselt number on the hot wall, normalized by the conduction solution.
-
-        The halfway wall sits half a cell outside the first fluid column, so the wall
-        gradient is estimated from that half-cell distance.
-        """
-        nx = self.grid_shape[0]
-        wall_gradient = (self.t_hot - temperature[0]) / 0.5
-        conduction_gradient = (self.t_hot - self.t_cold) / nx
-        return float(np.mean(wall_gradient) / conduction_gradient)
+        """Average Nusselt number on the hot wall, normalized by the conduction solution."""
+        delta_t = self.t_hot - self.t_cold
+        return float(np.mean(wall_nusselt(temperature, "left", self.t_hot, delta_t, length=self.grid_shape[0], order=1)))
 
     def post_process(self, i):
         u, temperature = self.fields()

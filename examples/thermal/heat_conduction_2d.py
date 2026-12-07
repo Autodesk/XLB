@@ -11,7 +11,8 @@ the classic parabola
 
     T(y) = T_wall + (q''' * L^2) / (2 * k) * (y / L) * (1 - y / L)
 
-which the example compares against the simulation.
+which the example compares against the simulation. A single ScalarModule run by a
+CoupledSolver without couplings is the plain single-physics case.
 """
 
 import xlb
@@ -19,9 +20,9 @@ from xlb.compute_backend import ComputeBackend
 from xlb.precision_policy import PrecisionPolicy
 from xlb.grid import grid_factory
 from xlb.helper import omega_from_diffusivity
-from xlb.operator.stepper import ThermalStepper
+from xlb.operator.stepper import ScalarTransportStepper
 from xlb.operator.boundary_condition import ScalarDirichletBC, ScalarNeumannBC
-from xlb.operator.macroscopic import ZeroMoment
+from xlb.multiphysics import ScalarModule, CoupledSolver
 from xlb.utils import save_fields_vtk, save_image
 import xlb.velocity_set
 import matplotlib.pyplot as plt
@@ -55,19 +56,15 @@ class HeatConduction2D:
         self.setup_boundary_conditions()
         self.setup_stepper()
 
-        # The scalar populations and the boundary masks are owned by the thermal stepper
-        self.g_0, self.g_1, self.bc_mask, self.missing_mask = self.stepper.prepare_fields(phi_init=self.wall_temperature)
-
-        # A zero velocity field reduces the transport equation to pure conduction
-        self.u, self.source = self.stepper.prepare_aux_fields()
+        # The scalar populations, the boundary masks and the input fields are owned by the module.
+        # A zero velocity field reduces the transport equation to pure conduction.
+        self.thermal = ScalarModule(self.stepper, omega=self.omega, phi_init=self.wall_temperature, name="temperature")
         if self.compute_backend == ComputeBackend.WARP:
-            self.source.fill_(self.source_value)
-            # Warp operators write into preallocated outputs
-            self.phi = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
+            self.thermal.source.fill_(self.source_value)
         else:
-            self.source = self.source.at[0].set(self.source_value)
+            self.thermal.source = self.thermal.source.at[0].set(self.source_value)
 
-        self.zero_moment = ZeroMoment(velocity_set=self.velocity_set, precision_policy=self.precision_policy, compute_backend=self.compute_backend)
+        self.solver = CoupledSolver(modules=[self.thermal])
 
     def define_boundary_indices(self):
         box = self.grid.bounding_box_indices()
@@ -84,25 +81,20 @@ class HeatConduction2D:
         self.boundary_conditions = [bc_cooled, bc_insulated]
 
     def setup_stepper(self):
-        self.stepper = ThermalStepper(
+        self.stepper = ScalarTransportStepper(
             grid=self.grid,
             boundary_conditions=self.boundary_conditions,
         )
 
     def run(self, num_steps, post_process_interval=1000):
-        for i in range(num_steps):
-            self.g_0, self.g_1 = self.stepper(self.g_0, self.g_1, self.u, self.source, self.bc_mask, self.missing_mask, self.omega, i)
-            self.g_0, self.g_1 = self.g_1, self.g_0
-
-            if i % post_process_interval == 0 or i == num_steps - 1:
-                self.post_process(i)
+        self.solver.run(num_steps, callback=self.post_process, interval=post_process_interval)
 
     def temperature(self):
-        """Recover the temperature field as the zeroth moment of the scalar populations."""
+        """Temperature field of the last step, as a 2D NumPy array."""
         if self.compute_backend == ComputeBackend.WARP:
             # Warp fields carry a trailing z axis of size 1 in 2D
-            return self.zero_moment(self.g_0, self.phi).numpy()[0, :, :, 0]
-        return np.asarray(self.zero_moment(self.g_0))[0]
+            return self.thermal.phi.numpy()[0, :, :, 0]
+        return np.asarray(self.thermal.phi)[0]
 
     def analytical_profile(self):
         """Steady parabolic profile across the slab, evaluated at the cell centres."""

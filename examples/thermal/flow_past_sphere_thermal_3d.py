@@ -11,10 +11,10 @@ scalar uses D3Q7, the minimal 3D stencil that recovers the advection-diffusion e
 see xlb/velocity_set/d3q7.py for why it has cs^2 = 1/4 rather than the 1/3 used everywhere
 else in XLB, and why omega_from_diffusivity must be told that explicitly.
 
-The coupling is one-way and explicit: at every step the flow advances, the velocity is
-recovered from its populations, and the thermal solver advances using that velocity. The
-scalar exerts no force back on the flow; that is the Boussinesq stage
-(examples/tutorials/06_buoyant_cavity.ipynb), not implemented here.
+The coupling is one-way: a FlowModule and a ScalarModule are linked by an AdvectionCoupling,
+so at every step the flow advances, its velocity is recovered and handed to the temperature,
+and the temperature advances using that velocity. The scalar exerts no force back on the flow;
+that is the Boussinesq stage (examples/thermal/buoyant_cavity_2d.py), not used here.
 
 Boundary condition choices, and why they matter
 ------------------------------------------------
@@ -42,7 +42,8 @@ this exact case:
      solver never reads that value back, so it never mattered before; the scalar solver
      does read it, and a near-zero velocity face looks to it like a stagnation wall
      sitting across the exit. The velocity is repaired (copied from the interior
-     neighbour plane) before being handed to the thermal stepper.
+     neighbour plane) by the transform of the AdvectionCoupling, before the temperature
+     sees it.
 
 Run directly to execute a short simulation and write periodic VTK/PNG snapshots.
 """
@@ -59,7 +60,7 @@ from xlb.compute_backend import ComputeBackend
 from xlb.precision_policy import PrecisionPolicy
 from xlb.grid import grid_factory
 from xlb.helper import omega_from_diffusivity
-from xlb.operator.stepper import IncompressibleNavierStokesStepper, ThermalStepper
+from xlb.operator.stepper import IncompressibleNavierStokesStepper, ScalarTransportStepper
 from xlb.operator.boundary_condition import (
     HalfwayBounceBackBC,
     RegularizedBC,
@@ -68,8 +69,8 @@ from xlb.operator.boundary_condition import (
     ScalarOutflowBC,
     ScalarNeumannBC,
 )
-from xlb.operator.macroscopic import Macroscopic, ZeroMoment
 from xlb.operator.force.momentum_transfer import MomentumTransfer
+from xlb.multiphysics import FlowModule, ScalarModule, AdvectionCoupling, CoupledSolver
 from xlb.utils import save_fields_vtk, save_image
 
 
@@ -227,12 +228,12 @@ class FlowPastSphereThermal3D:
             HalfwayBounceBackBC(indices=self.sphere),
         ]
         self.bc_sphere = flow_bcs[-1]
-        self.flow_stepper = IncompressibleNavierStokesStepper(
+        flow_stepper = IncompressibleNavierStokesStepper(
             grid=self.grid,
             boundary_conditions=flow_bcs,
             collision_type="BGK",
         )
-        self.f_0, self.f_1, self.bc_mask, self.missing_mask = self.flow_stepper.prepare_fields()
+        self.flow = FlowModule(flow_stepper, omega=self.omega_flow)
 
         thermal_inlet, thermal_outlet, thermal_walls = self.define_thermal_boundary_indices()
         thermal_bcs = [
@@ -241,7 +242,7 @@ class FlowPastSphereThermal3D:
             ScalarDirichletBC(value=1.0, indices=thermal_inlet),
             ScalarDirichletBC(value=0.0, indices=self.sphere),
         ]
-        self.thermal_stepper = ThermalStepper(
+        thermal_stepper = ScalarTransportStepper(
             grid=self.grid,
             boundary_conditions=thermal_bcs,
             velocity_set=self.thermal_velocity_set,
@@ -253,26 +254,14 @@ class FlowPastSphereThermal3D:
         # gives exactly T = -1 on every sphere node, a spike that then advects downstream.
         phi_init = np.ones((1, *self.grid_shape))
         phi_init[0, self.sphere[0], self.sphere[1], self.sphere[2]] = 0.0
+        self.thermal = ScalarModule(thermal_stepper, omega=self.omega_thermal, phi_init=phi_init, name="temperature")
 
-        self.g_0, self.g_1, self.bc_mask_thermal, self.missing_mask_thermal = self.thermal_stepper.prepare_fields(phi_init=phi_init)
-        self.u_thermal, self.source_thermal = self.thermal_stepper.prepare_aux_fields()
-
-        # Warp operators write into preallocated outputs. The flow velocity is recovered
-        # straight into the thermal stepper's advecting-velocity field.
-        if self.compute_backend == ComputeBackend.WARP:
-            self.rho = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
-            self.phi = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
-
-        self.macroscopic = Macroscopic(
-            compute_backend=self.compute_backend,
-            precision_policy=self.precision_policy,
-            velocity_set=self.flow_velocity_set,
+        # One-way coupling, with the outlet face of the velocity repaired on the way
+        self.solver = CoupledSolver(
+            modules=[self.flow, self.thermal],
+            couplings=[AdvectionCoupling(self.flow, self.thermal, transform=self.sanitize_outlet_velocity)],
         )
-        self.zero_moment = ZeroMoment(
-            velocity_set=self.thermal_velocity_set,
-            precision_policy=self.precision_policy,
-            compute_backend=self.compute_backend,
-        )
+
         self.momentum_transfer = MomentumTransfer(self.bc_sphere, compute_backend=self.compute_backend)
         self.sphere_cross_section = np.pi * self.sphere_radius**2
 
@@ -290,48 +279,24 @@ class FlowPastSphereThermal3D:
         if self.compute_backend == ComputeBackend.WARP:
             wp.launch(copy_outlet_plane_warp, inputs=[u], dim=(u.shape[0], u.shape[2], u.shape[3]), device=u.device)
             return u
+        u = jnp.asarray(u)
         return u.at[:, -1, :, :].set(u[:, -2, :, :])
 
     def drag_lift_coefficients(self):
-        force = self.momentum_transfer(self.f_0, self.f_1, self.bc_mask, self.missing_mask)
+        force = self.momentum_transfer(self.flow.f_0, self.flow.f_1, self.flow.bc_mask, self.flow.missing_mask)
         cd = 2.0 * force[0] / (self.u_inlet**2 * self.sphere_cross_section)
         cl = 2.0 * force[2] / (self.u_inlet**2 * self.sphere_cross_section)
         return float(cd), float(cl)
 
     def run(self, num_steps, post_process_interval=500):
-        for step in range(num_steps):
-            # 1. Advance the flow
-            self.f_0, self.f_1 = self.flow_stepper(self.f_0, self.f_1, self.bc_mask, self.missing_mask, self.omega_flow, step)
-            self.f_0, self.f_1 = self.f_1, self.f_0
-
-            # 2. Recover the velocity, repair the outlet face, hand it to the scalar
-            if self.compute_backend == ComputeBackend.WARP:
-                self.rho, self.u_thermal = self.macroscopic(self.f_0, self.rho, self.u_thermal)
-                self.u_thermal = self.sanitize_outlet_velocity(self.u_thermal)
-            else:
-                _, u_flow = self.macroscopic(self.f_0)
-                self.u_thermal = self.sanitize_outlet_velocity(jnp.asarray(u_flow))
-
-            # 3. Advance the scalar, advected by that velocity
-            self.g_0, self.g_1 = self.thermal_stepper(
-                self.g_0, self.g_1, self.u_thermal, self.source_thermal,
-                self.bc_mask_thermal, self.missing_mask_thermal,
-                self.omega_thermal, step,
-            )
-            self.g_0, self.g_1 = self.g_1, self.g_0
-
-            if step % post_process_interval == 0 or step == num_steps - 1:
-                self.post_process(step)
+        self.solver.run(num_steps, callback=self.post_process, interval=post_process_interval)
 
     def fields(self):
+        # The flow's own buffers, leaving the repaired advecting velocity alone
+        rho, u = self.flow.macroscopic()
+        temperature = self.thermal.phi
         if self.compute_backend == ComputeBackend.WARP:
-            # Recover into a separate buffer, leaving the repaired advecting velocity alone
-            u = self.grid.create_field(cardinality=self.flow_velocity_set.d, dtype=self.precision_policy.store_precision)
-            self.rho, u = self.macroscopic(self.f_0, self.rho, u)
-            self.phi = self.zero_moment(self.g_0, self.phi)
-            return self.rho.numpy()[0], u.numpy(), self.phi.numpy()[0]
-        rho, u = self.macroscopic(self.f_0)
-        temperature = self.zero_moment(self.g_0)
+            return rho.numpy()[0], u.numpy(), temperature.numpy()[0]
         return np.asarray(rho)[0], np.asarray(u), np.asarray(temperature)[0]
 
     def post_process(self, step):

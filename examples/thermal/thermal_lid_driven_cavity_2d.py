@@ -9,10 +9,10 @@ The flow is the standard lid-driven cavity: a moving top wall drives a recircula
 a closed box. The temperature is carried by that recirculation while being conducted between
 a hot left wall and a cold right wall, with insulated top and bottom faces.
 
-The coupling is one-way and explicit. Each step the velocity is recovered from the flow
-populations and handed to the thermal stepper, which owns a separate set of populations on
-its own (D2Q5) stencil. The scalar exerts no force back on the flow; that is the Boussinesq
-stage, which builds on this example.
+The coupling is one-way: a FlowModule (D2Q9) and a ScalarModule (D2Q5), each with its own
+populations and boundary conditions, are linked by a single AdvectionCoupling that hands the
+flow velocity to the temperature after every flow step. The scalar exerts no force back on the
+flow; adding a BoussinesqCoupling makes it two-way (see buoyant_cavity_2d.py).
 """
 
 import xlb
@@ -20,14 +20,15 @@ from xlb.compute_backend import ComputeBackend
 from xlb.precision_policy import PrecisionPolicy
 from xlb.grid import grid_factory
 from xlb.helper import omega_from_diffusivity
-from xlb.operator.stepper import IncompressibleNavierStokesStepper, ThermalStepper
+from xlb.operator.stepper import IncompressibleNavierStokesStepper, ScalarTransportStepper
 from xlb.operator.boundary_condition import (
     HalfwayBounceBackBC,
     EquilibriumBC,
     ScalarDirichletBC,
     ScalarNeumannBC,
 )
-from xlb.operator.macroscopic import Macroscopic, ZeroMoment
+from xlb.multiphysics import FlowModule, ScalarModule, AdvectionCoupling, CoupledSolver
+from xlb.physics.thermal import wall_nusselt
 from xlb.utils import save_fields_vtk, save_image
 import xlb.velocity_set
 import matplotlib.pyplot as plt
@@ -70,25 +71,14 @@ class ThermalLidDrivenCavity2D:
 
     def _setup(self):
         self.setup_stepper()
-        self.f_0, self.f_1, self.bc_mask, self.missing_mask = self.flow_stepper.prepare_fields()
 
-        # The thermal stepper carries its own populations and its own boundary masks, so the
-        # thermal and flow boundary conditions are completely independent
-        self.g_0, self.g_1, self.bc_mask_thermal, self.missing_mask_thermal = self.thermal_stepper.prepare_fields(phi_init=0.0)
-        self.u, self.source = self.thermal_stepper.prepare_aux_fields()
+        # Each module carries its own populations and boundary masks, so the thermal and flow
+        # boundary conditions are completely independent
+        self.flow = FlowModule(self.flow_stepper, omega=self.omega)
+        self.thermal = ScalarModule(self.thermal_stepper, omega=self.omega_thermal, phi_init=0.0, name="temperature")
 
-        # Warp operators write into preallocated outputs. The flow velocity is recovered
-        # straight into the thermal stepper's advecting-velocity field.
-        if self.compute_backend == ComputeBackend.WARP:
-            self.rho = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
-            self.phi = self.grid.create_field(cardinality=1, dtype=self.precision_policy.store_precision)
-
-        self.macroscopic = Macroscopic()
-        self.zero_moment = ZeroMoment(
-            velocity_set=self.thermal_velocity_set,
-            precision_policy=self.precision_policy,
-            compute_backend=self.compute_backend,
-        )
+        # One-way coupling: the flow velocity advects the temperature
+        self.solver = CoupledSolver(modules=[self.flow, self.thermal], couplings=[AdvectionCoupling(self.flow, self.thermal)])
 
     def define_boundary_indices(self):
         box = self.grid.bounding_box_indices()
@@ -125,39 +115,21 @@ class ThermalLidDrivenCavity2D:
             ScalarDirichletBC(value=0.0, indices=cold),
             ScalarNeumannBC(flux=0.0, indices=insulated),
         ]
-        self.thermal_stepper = ThermalStepper(
+        self.thermal_stepper = ScalarTransportStepper(
             grid=self.grid,
             boundary_conditions=thermal_bcs,
             velocity_set=self.thermal_velocity_set,
         )
 
     def run(self, num_steps, post_process_interval=1000):
-        for i in range(num_steps):
-            # Advance the flow
-            self.f_0, self.f_1 = self.flow_stepper(self.f_0, self.f_1, self.bc_mask, self.missing_mask, self.omega, i)
-            self.f_0, self.f_1 = self.f_1, self.f_0
-
-            # Hand the freshly computed velocity to the scalar, then advance the scalar
-            if self.compute_backend == ComputeBackend.WARP:
-                self.rho, self.u = self.macroscopic(self.f_0, self.rho, self.u)
-            else:
-                _, self.u = self.macroscopic(self.f_0)
-            self.g_0, self.g_1 = self.thermal_stepper(
-                self.g_0, self.g_1, self.u, self.source, self.bc_mask_thermal, self.missing_mask_thermal, self.omega_thermal, i
-            )
-            self.g_0, self.g_1 = self.g_1, self.g_0
-
-            if i % post_process_interval == 0 or i == num_steps - 1:
-                self.post_process(i)
+        self.solver.run(num_steps, callback=self.post_process, interval=post_process_interval)
 
     def fields(self):
+        rho, _ = self.flow.macroscopic()
+        u, temperature = self.thermal.u, self.thermal.phi
         if self.compute_backend == ComputeBackend.WARP:
             # Warp fields carry a trailing z axis of size 1 in 2D
-            self.rho, self.u = self.macroscopic(self.f_0, self.rho, self.u)
-            self.phi = self.zero_moment(self.g_0, self.phi)
-            return self.rho.numpy()[0, ..., 0], self.u.numpy()[..., 0], self.phi.numpy()[0, ..., 0]
-        rho, u = self.macroscopic(self.f_0)
-        temperature = self.zero_moment(self.g_0)
+            return rho.numpy()[0, ..., 0], u.numpy()[..., 0], temperature.numpy()[0, ..., 0]
         return np.asarray(rho)[0], np.asarray(u), np.asarray(temperature)[0]
 
     def post_process(self, i):
@@ -174,15 +146,8 @@ class ThermalLidDrivenCavity2D:
         print(f"step {i:>7d}  T in [{temperature.min():.4f}, {temperature.max():.4f}]  u_max = {u_magnitude.max():.5f}  Nu = {nusselt:.4f}")
 
     def nusselt_number(self, temperature):
-        """Average Nusselt number on the hot wall, normalized by the conduction solution.
-
-        The halfway wall sits half a cell outside the first fluid column, so the wall
-        gradient is estimated from that half-cell distance.
-        """
-        nx = self.grid_shape[0]
-        wall_gradient = (1.0 - temperature[0]) / 0.5
-        conduction_gradient = 1.0 / nx
-        return float(np.mean(wall_gradient) / conduction_gradient)
+        """Average Nusselt number on the hot wall, normalized by the conduction solution."""
+        return float(np.mean(wall_nusselt(temperature, "left", 1.0, 1.0, length=self.grid_shape[0], order=1)))
 
     def plot(self):
         _, u, temperature = self.fields()
