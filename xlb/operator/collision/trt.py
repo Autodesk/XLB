@@ -146,10 +146,10 @@ def trt_rates_from_diffusivity(diffusivity, magic=0.25, cs2=1.0 / 3.0):
     omega_plus, omega_minus : float
         Relaxation rates of the even and odd moments.
     """
-    cs2 = float(getattr(cs2, "cs2", cs2))
+    from xlb.helper import omega_from_diffusivity  # local import: xlb.helper imports the operators
+
     assert diffusivity > 0.0, "The TRT diffusivity must be positive"
     assert magic > 0.0, "The TRT magic parameter must be positive"
 
-    lambda_minus = diffusivity / cs2
-    lambda_plus = magic / lambda_minus
-    return 1.0 / (lambda_plus + 0.5), 1.0 / (lambda_minus + 0.5)
+    omega_minus = omega_from_diffusivity(diffusivity, cs2)
+    return trt_omega_plus(omega_minus, magic), omega_minus

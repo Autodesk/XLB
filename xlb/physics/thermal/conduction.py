@@ -10,6 +10,7 @@ import warp as wp
 
 from xlb import DefaultConfig
 from xlb.compute_backend import ComputeBackend
+from xlb.helper import omega_from_diffusivity
 from xlb.multiphysics import ScalarModule
 from xlb.operator.boundary_condition import ScalarDirichletBC, ScalarNeumannBC
 from xlb.operator.stepper import ScalarTransportStepper
@@ -139,7 +140,7 @@ class HeatConductionSolver:
         r"""Set the lattice time step :math:`\Delta t` (s), with the relaxation rates and the source it implies."""
         self.dt = dt
         lattice_diffusivity = self.diffusivity * dt / self.dx**2
-        self._write("omega", 1.0 / (lattice_diffusivity / float(self.velocity_set.cs2) + 0.5))
+        self._write("omega", omega_from_diffusivity(lattice_diffusivity, cs2=self.velocity_set))
         self._write("source", dt * self.power / self.heat_capacity)
 
     def temperature(self):

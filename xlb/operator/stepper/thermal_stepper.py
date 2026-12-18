@@ -9,7 +9,6 @@ macroscopic scalar) or the modules of :mod:`xlb.multiphysics`.
 
 from xlb.compute_backend import ComputeBackend
 from xlb.operator import Operator
-from xlb.operator.source import ScalarSource
 from xlb.operator.stepper.scalar_transport_stepper import ScalarTransportStepper
 
 
@@ -42,8 +41,6 @@ class ThermalStepper(ScalarTransportStepper):
         collision_type="BGK",
     ):
         super().__init__(grid, boundary_conditions, velocity_set=velocity_set, collision_type=collision_type)
-        self.source = ScalarSource(self.velocity_set, self.precision_policy, self.compute_backend)
-
     def prepare_aux_fields(self):
         """Allocate the advecting velocity and volumetric source fields.
 
