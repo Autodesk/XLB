@@ -121,3 +121,35 @@ def trt_omega_plus(omega_minus, magic=0.25):
     floats and on traced JAX values alike.
     """
     return 1.0 / (magic / (1.0 / omega_minus - 0.5) + 0.5)
+
+
+def trt_rates_from_diffusivity(diffusivity, magic=0.25, cs2=1.0 / 3.0):
+    r"""TRT relaxation rates of a scalar population for a given lattice diffusivity.
+
+    The odd rate sets the diffusivity, :math:`D = c_s^2 (1/\omega^- - 1/2)`, and the even rate
+    follows from the magic parameter, see :func:`trt_omega_plus`. Steady solutions depend on
+    :math:`D` and :math:`\Lambda` only, so fixing :math:`\Lambda` makes them independent of the
+    lattice time step.
+
+    Parameters
+    ----------
+    diffusivity : float
+        Diffusivity in lattice units, must be positive.
+    magic : float, optional (Default = 0.25)
+        Magic parameter :math:`\Lambda`.
+    cs2 : float or VelocitySet, optional (Default = 1/3)
+        Lattice speed of sound squared, or the velocity set to take it from. D3Q7 has
+        :math:`c_s^2 = 1/4`, so pass the velocity set itself when unsure.
+
+    Returns
+    -------
+    omega_plus, omega_minus : float
+        Relaxation rates of the even and odd moments.
+    """
+    cs2 = float(getattr(cs2, "cs2", cs2))
+    assert diffusivity > 0.0, "The TRT diffusivity must be positive"
+    assert magic > 0.0, "The TRT magic parameter must be positive"
+
+    lambda_minus = diffusivity / cs2
+    lambda_plus = magic / lambda_minus
+    return 1.0 / (lambda_plus + 0.5), 1.0 / (lambda_minus + 0.5)

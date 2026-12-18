@@ -225,3 +225,39 @@ def test_trt_omega_plus_sets_the_magic_parameter():
 
 if __name__ == "__main__":
     pytest.main()
+
+
+def test_trt_rates_from_diffusivity_give_the_requested_diffusivity_and_magic_parameter():
+    """The odd rate sets D = cs2 (1/omega_minus - 1/2) and the even rate the magic parameter, for D2Q5 and D3Q7."""
+    from xlb.operator.collision import trt_rates_from_diffusivity
+
+    for cs2 in (1.0 / 3.0, 0.25):
+        for diffusivity, magic in [(0.02, 0.25), (0.3, 1.0 / 12.0), (0.1, 3.0 / 16.0)]:
+            omega_plus, omega_minus = trt_rates_from_diffusivity(diffusivity, magic, cs2)
+            assert cs2 * (1.0 / omega_minus - 0.5) == pytest.approx(diffusivity, rel=1e-12)
+            assert (1.0 / omega_plus - 0.5) * (1.0 / omega_minus - 0.5) == pytest.approx(magic, rel=1e-12)
+            assert omega_plus == pytest.approx(trt_omega_plus(omega_minus, magic), rel=1e-12)
+    # the velocity set can be passed instead of cs2
+    init_xlb_env(ComputeBackend.JAX, xlb.velocity_set.D3Q7)
+    vs = xlb.velocity_set.D3Q7(precision_policy=PRECISION, compute_backend=ComputeBackend.JAX)
+    assert trt_rates_from_diffusivity(0.1, 0.25, vs) == pytest.approx(trt_rates_from_diffusivity(0.1, 0.25, 0.25), rel=1e-12)
+
+
+def test_steppers_with_different_boundary_conditions_do_not_share_a_kernel():
+    """Two Warp steppers with the same number of boundary conditions of different types give different results.
+
+    The boundary conditions are chained in Python so that their ids enter the hash of the compiled kernel; a loop over
+    ``wp.static`` indices of the list would leave them out, and a Neumann stepper could reuse the binary of a Dirichlet one.
+    """
+    init_xlb_env(ComputeBackend.WARP)
+    grid = grid_factory((12, 12), compute_backend=ComputeBackend.WARP)
+    box = grid.bounding_box_indices()
+    results = []
+    for bc in (ScalarDirichletBC(value=1.0, indices=box["bottom"]), ScalarNeumannBC(flux=0.0, indices=box["bottom"])):
+        stepper = ScalarTransportStepper(grid=grid, boundary_conditions=[bc])
+        g_0, g_1, bc_mask, missing_mask = stepper.prepare_fields(phi_init=0.0)
+        u, source, _, phi = stepper.prepare_aux_fields()
+        g_0, phi = run(stepper, g_0, g_1, u, source, None, phi, bc_mask, missing_mask, 1.0, 50)
+        results.append(to_numpy(phi, ComputeBackend.WARP))
+    assert np.abs(results[0]).max() > 0.1  # the Dirichlet wall heated the box
+    assert np.abs(results[1]).max() < 1e-12  # the adiabatic wall did not

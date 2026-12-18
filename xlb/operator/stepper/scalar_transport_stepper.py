@@ -16,6 +16,7 @@ Warp.
 from functools import partial
 
 import numpy as np
+import jax.numpy as jnp
 from jax import jit
 import warp as wp
 from typing import Any
@@ -90,6 +91,11 @@ class ScalarTransportStepper(Stepper):
     reaction : bool, optional (Default = False)
         Whether the step takes a reaction field :math:`R`. Without it the reaction term is
         compiled out.
+    variable_relaxation : bool, optional (Default = False)
+        If True, *omega* is a field of cardinality 1 (the rate that sets the diffusivity at
+        every node) instead of a number, which allows a diffusivity that varies in space
+        (e.g. the materials of a reactor core). With TRT the even rate follows node by node
+        from *magic*. Solid nodes (``BC_SOLID``) are skipped.
 
     Notes
     -----
@@ -113,12 +119,14 @@ class ScalarTransportStepper(Stepper):
         collision_type="BGK",
         magic=0.25,
         reaction=False,
+        variable_relaxation=False,
     ):
         if collision_type not in ("BGK", "TRT"):
             raise ValueError(f"Unsupported collision type for scalar transport: {collision_type}")
         self.collision_type = collision_type
         self.magic = float(magic)
         self.has_reaction = bool(reaction)
+        self.variable_relaxation = bool(variable_relaxation)
 
         # Note: Stepper.__init__ is deliberately bypassed here. It forces the velocity set to
         # DefaultConfig.velocity_set, whereas the scalar populations usually live on a reduced
@@ -254,7 +262,10 @@ class ScalarTransportStepper(Stepper):
         return bc_mask, missing_mask
 
     def relaxation_rates(self, omega):
-        """Even and odd relaxation rates of the step for the rate *omega* that sets the diffusivity."""
+        """Even and odd relaxation rates of the step for the rate *omega* that sets the diffusivity.
+
+        With ``variable_relaxation`` *omega* is a field and so are the rates.
+        """
         if self.collision_type == "TRT":
             return trt_omega_plus(omega, self.magic), omega
         return omega, omega
@@ -320,6 +331,11 @@ class ScalarTransportStepper(Stepper):
                     missing_mask,
                 )
 
+        # Solid nodes are skipped, as in the Warp kernel
+        solid = bc_mask == BC_SOLID
+        g_post_collision = jnp.where(solid, g, g_post_collision)
+        phi = jnp.where(solid, 0.0, phi)
+
         # Copy back to store precision
         g_1 = self.precision_policy.cast_to_store_jax(g_post_collision)
         phi = self.precision_policy.cast_to_store_jax(phi)
@@ -339,6 +355,9 @@ class ScalarTransportStepper(Stepper):
         _has_reaction = self.has_reaction
         _is_trt = self.collision_type == "TRT"
         _stores_phi = self._stores_phi
+        _variable = self.variable_relaxation
+        _magic = _dtype(self.magic)
+        _omega_arg = _g_array if _variable else _dtype
 
         # apply_bc and the kernel are deliberately fully typed. Warp defers the wp.static
         # expressions of a generic (Any-typed) function until it is instantiated, and leaves
@@ -346,6 +365,50 @@ class ScalarTransportStepper(Stepper):
         # options) differ would then share a hash and silently reuse each other's compiled
         # binary, in memory and in the on-disk kernel cache. Concrete types resolve the
         # statics at declaration time.
+        # The BCs are chained in Python, each id and functional captured by a closure, which Warp hashes.
+        # A loop over wp.static(self.boundary_conditions[i]) is resolved only at codegen and left out of
+        # the kernel hash, so steppers with the same number of BCs would share a compiled kernel.
+        @wp.func
+        def apply_none(
+            index: wp.vec3i,
+            timestep: wp.int32,
+            _boundary_id: wp.uint8,
+            _missing_mask: _missing_mask_vec,
+            g_0: _g_array,
+            g_1: _g_array,
+            g_pre: _g_vec,
+            g_post: _g_vec,
+        ):
+            return g_post
+
+        def chain(previous, bc):
+            _id = wp.uint8(bc.id)
+            _functional = bc.warp_functional
+
+            @wp.func
+            def apply(
+                index: wp.vec3i,
+                timestep: wp.int32,
+                _boundary_id: wp.uint8,
+                _missing_mask: _missing_mask_vec,
+                g_0: _g_array,
+                g_1: _g_array,
+                g_pre: _g_vec,
+                g_post: _g_vec,
+            ):
+                if _boundary_id == _id:
+                    return _functional(index, timestep, _missing_mask, g_0, g_1, g_pre, g_post)
+                return previous(index, timestep, _boundary_id, _missing_mask, g_0, g_1, g_pre, g_post)
+
+            return apply
+
+        apply_streaming, apply_collision = apply_none, apply_none
+        for bc in self.boundary_conditions:
+            if bc.implementation_step == ImplementationStep.STREAMING:
+                apply_streaming = chain(apply_streaming, bc)
+            elif bc.implementation_step == ImplementationStep.COLLISION:
+                apply_collision = chain(apply_collision, bc)
+
         @wp.func
         def apply_bc(
             index: wp.vec3i,
@@ -358,19 +421,9 @@ class ScalarTransportStepper(Stepper):
             g_post: _g_vec,
             is_post_streaming: bool,
         ):
-            g_result = g_post
-
-            # Unroll the loop over boundary conditions
-            for i in range(wp.static(len(self.boundary_conditions))):
-                if is_post_streaming:
-                    if wp.static(self.boundary_conditions[i].implementation_step == ImplementationStep.STREAMING):
-                        if _boundary_id == wp.static(self.boundary_conditions[i].id):
-                            g_result = wp.static(self.boundary_conditions[i].warp_functional)(index, timestep, _missing_mask, g_0, g_1, g_pre, g_post)
-                else:
-                    if wp.static(self.boundary_conditions[i].implementation_step == ImplementationStep.COLLISION):
-                        if _boundary_id == wp.static(self.boundary_conditions[i].id):
-                            g_result = wp.static(self.boundary_conditions[i].warp_functional)(index, timestep, _missing_mask, g_0, g_1, g_pre, g_post)
-            return g_result
+            if is_post_streaming:
+                return apply_streaming(index, timestep, _boundary_id, _missing_mask, g_0, g_1, g_pre, g_post)
+            return apply_collision(index, timestep, _boundary_id, _missing_mask, g_0, g_1, g_pre, g_post)
 
         @wp.func
         def get_thread_data(
@@ -398,8 +451,8 @@ class ScalarTransportStepper(Stepper):
             phi: _g_array,
             bc_mask: _mask_array,
             missing_mask: _mask_array,
-            omega_plus: _dtype,
-            omega_minus: _dtype,
+            omega_plus: _omega_arg,
+            omega_minus: _omega_arg,
             timestep: wp.int32,
         ):
             i, j, k = wp.tid()
@@ -435,10 +488,19 @@ class ScalarTransportStepper(Stepper):
             # Relax towards the equilibrium of the bare moment and add the full source
             _geq = self.equilibrium.warp_functional(_m, _u)
             _g_post_collision = _g_post_stream
-            if wp.static(_is_trt):
-                _g_post_collision = self.collision.warp_functional(_g_post_stream, _geq, omega_plus, omega_minus)
+            if wp.static(_variable):
+                # the odd rate is read from the field and the even rate follows from the magic parameter
+                _omega_odd = _dtype(omega_minus[0, index[0], index[1], index[2]])
+                if wp.static(_is_trt):
+                    _omega_even = _one / (_magic / (_one / _omega_odd - _half) + _half)
+                    _g_post_collision = self.collision.warp_functional(_g_post_stream, _geq, _omega_even, _omega_odd)
+                else:
+                    _g_post_collision = self.collision.warp_functional(_g_post_stream, _geq, _omega_odd)
             else:
-                _g_post_collision = self.collision.warp_functional(_g_post_stream, _geq, omega_minus)
+                if wp.static(_is_trt):
+                    _g_post_collision = self.collision.warp_functional(_g_post_stream, _geq, omega_plus, omega_minus)
+                else:
+                    _g_post_collision = self.collision.warp_functional(_g_post_stream, _geq, omega_minus)
             _g_post_collision = _g_post_collision + self.equilibrium.warp_functional(_total_source, _u)
 
             # Apply post-collision boundary conditions
@@ -453,7 +515,12 @@ class ScalarTransportStepper(Stepper):
         return None, kernel
 
     def _launch_warp(self, g_0, g_1, u, source, reaction, phi, bc_mask, missing_mask, omega, timestep):
-        omega_plus, omega_minus = self.relaxation_rates(omega)
+        if self.variable_relaxation:
+            # the kernel reads the odd rate from the field and derives the even one
+            omega_plus = omega_minus = omega
+        else:
+            omega_plus, omega_minus = self.relaxation_rates(omega)
+            omega_plus, omega_minus = self.compute_dtype(omega_plus), self.compute_dtype(omega_minus)
         # The unused reaction and phi slots only need a field of the right type
         wp.launch(
             self.warp_kernel,
@@ -466,8 +533,8 @@ class ScalarTransportStepper(Stepper):
                 g_0 if phi is None else phi,
                 bc_mask,
                 missing_mask,
-                self.compute_dtype(omega_plus),
-                self.compute_dtype(omega_minus),
+                omega_plus,
+                omega_minus,
                 timestep,
             ],
             dim=g_0.shape[1:],

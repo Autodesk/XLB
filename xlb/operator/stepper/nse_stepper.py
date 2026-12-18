@@ -389,6 +389,52 @@ class IncompressibleNavierStokesStepper(Stepper):
         # registry ids would then share a hash and silently reuse each other's compiled
         # binary, in memory and in the on-disk kernel cache. Concrete types resolve the
         # statics at declaration time.
+        # For the same reason the BCs are chained in Python, each id and functional captured by a
+        # closure, which Warp hashes: a loop over wp.static(self.boundary_conditions[i]) is resolved
+        # only at codegen and left out of the kernel hash.
+        @wp.func
+        def apply_none(
+            index: wp.vec3i,
+            timestep: wp.int32,
+            _boundary_id: wp.uint8,
+            _missing_mask: _missing_mask_vec,
+            f_0: _f_array,
+            f_1: _f_array,
+            f_pre: _f_vec,
+            f_post: _f_vec,
+        ):
+            return f_post
+
+        def chain(previous, bc_id, functional):
+            _id = wp.uint8(bc_id)
+
+            @wp.func
+            def apply(
+                index: wp.vec3i,
+                timestep: wp.int32,
+                _boundary_id: wp.uint8,
+                _missing_mask: _missing_mask_vec,
+                f_0: _f_array,
+                f_1: _f_array,
+                f_pre: _f_vec,
+                f_post: _f_vec,
+            ):
+                if _boundary_id == _id:
+                    return functional(index, timestep, _missing_mask, f_0, f_1, f_pre, f_post)
+                return previous(index, timestep, _boundary_id, _missing_mask, f_0, f_1, f_pre, f_post)
+
+            return apply
+
+        # After collision, the auxiliary data of an extrapolation outflow BC replace the result of its functional
+        apply_streaming, apply_collision = apply_none, apply_none
+        for bc in self.boundary_conditions:
+            if bc.implementation_step == ImplementationStep.STREAMING:
+                apply_streaming = chain(apply_streaming, bc.id, bc.warp_functional)
+            if bc.id in extrapolation_outflow_bc_ids:
+                apply_collision = chain(apply_collision, bc.id, bc.assemble_auxiliary_data)
+            elif bc.implementation_step == ImplementationStep.COLLISION:
+                apply_collision = chain(apply_collision, bc.id, bc.warp_functional)
+
         @wp.func
         def apply_bc(
             index: wp.vec3i,
@@ -401,24 +447,9 @@ class IncompressibleNavierStokesStepper(Stepper):
             f_post: _f_vec,
             is_post_streaming: bool,
         ):
-            f_result = f_post
-
-            # Unroll the loop over boundary conditions
-            for i in range(wp.static(len(self.boundary_conditions))):
-                if is_post_streaming:
-                    if wp.static(self.boundary_conditions[i].implementation_step == ImplementationStep.STREAMING):
-                        if _boundary_id == wp.static(self.boundary_conditions[i].id):
-                            f_result = wp.static(self.boundary_conditions[i].warp_functional)(index, timestep, _missing_mask, f_0, f_1, f_pre, f_post)
-                else:
-                    if wp.static(self.boundary_conditions[i].implementation_step == ImplementationStep.COLLISION):
-                        if _boundary_id == wp.static(self.boundary_conditions[i].id):
-                            f_result = wp.static(self.boundary_conditions[i].warp_functional)(index, timestep, _missing_mask, f_0, f_1, f_pre, f_post)
-                    if wp.static(self.boundary_conditions[i].id in extrapolation_outflow_bc_ids):
-                        if _boundary_id == wp.static(self.boundary_conditions[i].id):
-                            f_result = wp.static(self.boundary_conditions[i].assemble_auxiliary_data)(
-                                index, timestep, _missing_mask, f_0, f_1, f_pre, f_post
-                            )
-            return f_result
+            if is_post_streaming:
+                return apply_streaming(index, timestep, _boundary_id, _missing_mask, f_0, f_1, f_pre, f_post)
+            return apply_collision(index, timestep, _boundary_id, _missing_mask, f_0, f_1, f_pre, f_post)
 
         @wp.func
         def get_thread_data(
@@ -437,6 +468,46 @@ class IncompressibleNavierStokesStepper(Stepper):
             return _f0_thread, _missing_mask
 
         @wp.func
+        def recover_none(
+            index: wp.vec3i,
+            _boundary_id: wp.uint8,
+            _missing_mask: _missing_mask_vec,
+            f_0: _f_array,
+            f_1: _f_array,
+        ):
+            return
+
+        def chain_recovery(previous, bc_id):
+            _id = wp.uint8(bc_id)
+
+            @wp.func
+            def recover(
+                index: wp.vec3i,
+                _boundary_id: wp.uint8,
+                _missing_mask: _missing_mask_vec,
+                f_0: _f_array,
+                f_1: _f_array,
+            ):
+                if _boundary_id == _id:
+                    for l in range(self.velocity_set.q):
+                        # Perform the swapping of data
+                        if l == lattice_central_index:
+                            # (i) Recover the values stored in the central index of f_1
+                            f_0[l, index[0], index[1], index[2]] = self.store_dtype(f_1[l, index[0], index[1], index[2]])
+                        elif _missing_mask[l] == wp.uint8(1):
+                            # (ii) Recover the values stored in the missing directions of f_1
+                            f_0[_opp_indices[l], index[0], index[1], index[2]] = self.store_dtype(f_1[_opp_indices[l], index[0], index[1], index[2]])
+                else:
+                    previous(index, _boundary_id, _missing_mask, f_0, f_1)
+
+            return recover
+
+        apply_recovery = recover_none
+        for bc in self.boundary_conditions:
+            if bc.needs_aux_recovery:
+                apply_recovery = chain_recovery(apply_recovery, bc.id)
+
+        @wp.func
         def apply_aux_recovery_bc(
             index: wp.vec3i,
             _boundary_id: wp.uint8,
@@ -449,21 +520,7 @@ class IncompressibleNavierStokesStepper(Stepper):
             # (ii) missing directions of f_1. Some BCs may or may not need all these available storage space. This function checks whether
             # the BC needs recovery of auxiliary data and then recovers the information for the next iteration (due to buffer swapping) by
             # writting the values of f_1 into f_0.
-
-            # Unroll the loop over boundary conditions
-            for i in range(wp.static(len(self.boundary_conditions))):
-                if wp.static(self.boundary_conditions[i].needs_aux_recovery):
-                    if _boundary_id == wp.static(self.boundary_conditions[i].id):
-                        for l in range(self.velocity_set.q):
-                            # Perform the swapping of data
-                            if l == lattice_central_index:
-                                # (i) Recover the values stored in the central index of f_1
-                                f_0[l, index[0], index[1], index[2]] = self.store_dtype(f_1[l, index[0], index[1], index[2]])
-                            elif _missing_mask[l] == wp.uint8(1):
-                                # (ii) Recover the values stored in the missing directions of f_1
-                                f_0[_opp_indices[l], index[0], index[1], index[2]] = self.store_dtype(
-                                    f_1[_opp_indices[l], index[0], index[1], index[2]]
-                                )
+            apply_recovery(index, _boundary_id, _missing_mask, f_0, f_1)
 
         @wp.kernel
         def kernel(
