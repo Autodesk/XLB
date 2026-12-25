@@ -81,7 +81,7 @@ def OOCmap(comm, ref_args, add_index=False, backend="jax"):
                 for ooc_array in ooc_array_args:
                     ooc_array.update_compute_index()
 
-            # Syncronize all processes
+            # Synchronize all processes
             cp.cuda.Device().synchronize()
             comm.Barrier()
 

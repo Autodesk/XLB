@@ -474,7 +474,7 @@ class MultiresIncompressibleNavierStokesStepper(Stepper):
             # In XLB, the BC auxiliary data (e.g. prescribed values of pressure or normal velocity) are stored in (i) central index of f_1 and/or
             # (ii) missing directions of f_1. Some BCs may or may not need all these available storage space. This function checks whether
             # the BC needs recovery of auxiliary data and then recovers the information for the next iteration (due to buffer swapping) by
-            # writting the values of f_1 into f_0.
+            # writing the values of f_1 into f_0.
 
             # Unroll the loop over boundary conditions
             for i in range(wp.static(len(self.boundary_conditions))):

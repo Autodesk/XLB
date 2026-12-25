@@ -66,7 +66,7 @@ class Stream(Operator):
         _c = self.velocity_set.c
         _f_vec = wp.types.vector(length=self.velocity_set.q, dtype=self.compute_dtype)
 
-        # Construct the funcional to get streamed indices
+        # Construct the functional to get streamed indices
         @wp.func
         def functional(
             f: wp.array4d(dtype=Any),
@@ -129,7 +129,7 @@ class Stream(Operator):
         _c = self.velocity_set.c
         _f_vec = wp.types.vector(length=self.velocity_set.q, dtype=self.compute_dtype)
 
-        # Construct the funcional to get streamed indices
+        # Construct the functional to get streamed indices
         @wp.func
         def functional(
             f: Any,

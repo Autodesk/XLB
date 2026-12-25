@@ -128,7 +128,7 @@ class HybridBC(BoundaryCondition):
         if (profile is not None) or (prescribed_value is not None):
             self.needs_moving_wall_treatment = True
 
-        # Handle no-slip BCs if neither prescribed_value or profile are provided.
+        # Handle no-slip BCs if neither prescribed_value nor profile is provided.
         if prescribed_value is None and profile is None:
             print(f"WARNING! Assuming no-slip condition for BC type = {self.__class__.__name__}_{self.bc_method}!")
             prescribed_value = [0, 0, 0]

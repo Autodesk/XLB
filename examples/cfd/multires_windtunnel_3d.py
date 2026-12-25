@@ -270,7 +270,7 @@ def plot_data(x0, output_dir, delta_x_coarse, sim, IOexporter, prefix="Ahmed"):
          x=0: end of the car, y=0: symmetry plane, z=0: ground plane
 
     S.Becker/H. Lienhart/C.Stoots
-    Insitute of Fluid Mechanics
+    Institute of Fluid Mechanics
     University Erlangen-Nuremberg
     Erlangen, Germany
     Coordaintes in meters need to convert to voxels

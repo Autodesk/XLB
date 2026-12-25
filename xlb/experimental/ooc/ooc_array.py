@@ -84,7 +84,7 @@ class OOCArray:
             raise ValueError(f"Number of tiles {self.nr_tiles} does not divide number of processes {self.nr_proc}.")
         self.nr_tiles_per_proc = self.nr_tiles // self.nr_proc
 
-        # Make the tile mapppings
+        # Make the tile mappings
         self.tile_process_map = {}
         self.tile_device_map = {}
         for i, tile_index in enumerate(itertools.product(*[range(n) for n in self.tile_dims])):
@@ -285,7 +285,7 @@ class OOCArray:
             The tile index.
         """
 
-        # Syncronize the current stream dth stream
+        # Synchronize the current stream dth stream
         stream = self.compute_streams_dth[self.current_compute_index]
         stream.synchronize()
         cp.cuda.get_current_stream().synchronize()
@@ -296,7 +296,7 @@ class OOCArray:
         # Split the compute array into a tile
         compute_tile.from_array(compute_array)
 
-        # Syncronize the current stream and the compute stream
+        # Synchronize the current stream and the compute stream
         cp.cuda.get_current_stream().synchronize()
 
         # Copy the tile from the compute tile to the store tile
