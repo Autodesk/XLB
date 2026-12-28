@@ -120,7 +120,7 @@ class FetchPopulations(Operator):
 
 class MomentumTransfer(Operator):
     """
-    An opertor for the momentum exchange method to compute the boundary force vector exerted on the solid geometry
+    An operator for the momentum exchange method to compute the boundary force vector exerted on the solid geometry
     based on [1] as described in [3]. Ref [2] shows how [1] is applicable to curved geometries only by using a
     bounce-back method (e.g. Bouzidi) that accounts for curved boundaries.
     NOTE: this function should be called after BC's are imposed.
@@ -236,7 +236,7 @@ class MomentumTransfer(Operator):
             for l in range(self.velocity_set.q):
                 _missing_mask[l] = self.read_field(missing_mask, index, l)
 
-            # Determin if boundary is an edge by checking if center is missing
+            # Determine if boundary is an edge by checking if center is missing
             is_edge = wp.bool(False)
             if _boundary_id == wp.uint8(_no_slip_id):
                 if _missing_mask[lattice_central_index] == wp.uint8(0):

@@ -150,7 +150,7 @@ class Grid(ABC):
         are numpy arrays of indices corresponding to each face.
         """
 
-        # If shape is not give, use self.shape
+        # If shape is not given, use self.shape
         if shape is None:
             shape = self.shape
 

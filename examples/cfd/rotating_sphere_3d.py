@@ -142,7 +142,7 @@ bc_sphere = HybridBC(
     voxelization_method=MeshVoxelizationMethod("RAY"),
     profile=bc_profile(),
 )
-# Not assining BC for walls makes them periodic.
+# Not assigning BC for walls makes them periodic.
 boundary_conditions = [bc_left, bc_do_nothing, bc_sphere]
 
 

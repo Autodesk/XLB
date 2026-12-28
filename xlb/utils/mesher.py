@@ -539,7 +539,7 @@ class MultiresIO(object):
         num_levels = grid_mres.num_levels
         assert num_levels == len(self.levels_data), "Error: Inconsistent number of levels!"
 
-        # Prepare the fields dictionary to be written by transfering multi-res NEON fields into stacked warp fields and then numpy arrays
+        # Prepare the fields dictionary to be written by transferring multi-res NEON fields into stacked warp fields and then numpy arrays
         fields_data = {}
         for field_name, cardinality in self.field_name_cardinality_dict.items():
             if field_name not in field_neon_dict:

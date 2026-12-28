@@ -138,7 +138,7 @@ class BoundaryCondition(Operator):
     @partial(jit, static_argnums=(0,), inline=True)
     def assemble_auxiliary_data(self, f_pre, f_post, bc_mask, missing_mask):
         """
-        A placeholder function for prepare the auxiliary distribution functions for the boundary condition.
+        A placeholder function for preparing the auxiliary distribution functions for the boundary condition.
         currently being called after collision only.
         """
         return f_post

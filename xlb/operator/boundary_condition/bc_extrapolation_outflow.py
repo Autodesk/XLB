@@ -94,7 +94,7 @@ class ExtrapolationOutflowBC(BoundaryCondition):
     @partial(jit, static_argnums=(0,), inline=True)
     def _roll(self, fld, vec):
         """
-        Perform rolling operation of a field with dimentions [q, nx, ny, nz] in a direction
+        Perform rolling operation of a field with dimensions [q, nx, ny, nz] in a direction
         given by vec. All q-directions are rolled at the same time.
         # TODO: how to improve this for multi-gpu runs?
         """

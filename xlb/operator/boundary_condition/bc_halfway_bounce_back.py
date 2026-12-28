@@ -69,7 +69,7 @@ class HalfwayBounceBackBC(BoundaryCondition):
         if (profile is not None) or (prescribed_value is not None):
             self.needs_moving_wall_treatment = True
 
-        # Handle no-slip BCs if neither prescribed_value or profile are provided.
+        # Handle no-slip BCs if neither prescribed_value nor profile is provided.
         if prescribed_value is None and profile is None:
             print(f"WARNING! Assuming no-slip condition for BC type = {self.__class__.__name__}!")
             prescribed_value = [0] * self.velocity_set.d
@@ -159,7 +159,7 @@ class HalfwayBounceBackBC(BoundaryCondition):
             for l in range(self.velocity_set.q):
                 # If the mask is missing then take the opposite index
                 if missing_mask[l] == wp.uint8(1):
-                    # Get the pre-streaming distribution function in oppisite direction
+                    # Get the pre-streaming distribution function in the opposite direction
                     _f[l] = f_pre[_opp_indices[l]]
 
                     # Add contribution due to moving_wall to f_missing
